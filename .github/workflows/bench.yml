@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [awsemu, localstack]
+        target: [awsemu, localstack, fakecloud, floci]
         run: ${{ fromJSON(needs.matrix.outputs.runs) }}
     env:
       AWS_REGION: us-east-1
@@ -45,7 +45,7 @@ jobs:
           t0=$(date +%s.%N)
           curl -fsSLo emu.deb https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
           t1=$(date +%s.%N)
-          sudo apt-get install -y -qq ./emu.deb >/dev/null
+          sudo dpkg -i emu.deb >/dev/null
           t2=$(date +%s.%N)
           EMULATOR_TELEMETRY=off nohup aws-emulator --idle-timeout 900 > emu.log 2>&1 &
           for i in $(seq 1 600); do
@@ -87,14 +87,63 @@ jobs:
             echo "AWS_SECRET_ACCESS_KEY=test"
           } >> "$GITHUB_ENV"
 
+      - name: Setup fakecloud
+        if: matrix.target == 'fakecloud'
+        run: |
+          set -euo pipefail
+          t0=$(date +%s.%N)
+          curl -fsSL https://github.com/faiscadev/fakecloud/releases/download/v0.51.0/fakecloud-v0.51.0-linux-amd64.tar.gz | tar xz
+          t1=$(date +%s.%N)
+          nohup ./fakecloud-v0.51.0-linux-amd64/fakecloud --addr 127.0.0.1:4566 --log-level warn > fc.log 2>&1 &
+          for i in $(seq 1 600); do
+            curl -sf http://127.0.0.1:4566/_fakecloud/health >/dev/null 2>&1 && break
+            sleep 0.05
+          done
+          t2=$(date +%s.%N)
+          echo "version=fakecloud v0.51.0" >> phases.txt
+          echo "fetch=$(echo "$t1-$t0" | bc)" >> phases.txt
+          echo "install=0" >> phases.txt
+          echo "start=$(echo "$t2-$t1" | bc)" >> phases.txt
+          {
+            echo "AWS_ENDPOINT_URL=http://127.0.0.1:4566"
+            echo "AWS_ACCESS_KEY_ID=test"
+            echo "AWS_SECRET_ACCESS_KEY=test"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Floci
+        if: matrix.target == 'floci'
+        run: |
+          set -euo pipefail
+          t0=$(date +%s.%N)
+          docker pull -q floci/floci:2.4.0 >/dev/null
+          t1=$(date +%s.%N)
+          docker run -d --name floci -p 127.0.0.1:4566:4566 floci/floci:2.4.0 >/dev/null
+          for i in $(seq 1 1200); do
+            curl -sf http://127.0.0.1:4566/_floci/health >/dev/null 2>&1 && break
+            sleep 0.05
+          done
+          t2=$(date +%s.%N)
+          echo "version=floci 2.4.0" >> phases.txt
+          echo "fetch=$(echo "$t1-$t0" | bc)" >> phases.txt
+          echo "install=0" >> phases.txt
+          echo "start=$(echo "$t2-$t1" | bc)" >> phases.txt
+          {
+            echo "AWS_ENDPOINT_URL=http://127.0.0.1:4566"
+            echo "AWS_ACCESS_KEY_ID=test"
+            echo "AWS_SECRET_ACCESS_KEY=test"
+          } >> "$GITHUB_ENV"
+
       - name: Bench
         run: |
           set -euo pipefail
           uv run -q --with boto3 python bench.py | tee bench.txt
           if [ "${{ matrix.target }}" = awsemu ]; then
             echo "rss_mib=$(( $(ps -o rss= -C aws-emulator | head -1) / 1024 ))" >> phases.txt
+          elif [ "${{ matrix.target }}" = fakecloud ]; then
+            echo "rss_mib=$(( $(ps -o rss= -C fakecloud | head -1) / 1024 ))" >> phases.txt
           else
-            echo "rss_mib=$(docker stats --no-stream --format '{{.MemUsage}}' ls | cut -d/ -f1 | tr -d ' ')" >> phases.txt
+            c=$([ "${{ matrix.target }}" = floci ] && echo floci || echo ls)
+            echo "rss_mib=$(docker stats --no-stream --format '{{.MemUsage}}' $c | cut -d/ -f1 | tr -d ' ')" >> phases.txt
           fi
 
       - name: Summary
