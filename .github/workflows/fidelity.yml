@@ -1,0 +1,88 @@
+name: fidelity
+on:
+  workflow_dispatch:
+    inputs:
+      suite_ref:
+        description: "aws/aws-emulator-evaluation-suite commit"
+        default: "4df2823bafface2ada35f482c07ff6668cc078e1"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        target: [awsemu, localstack, fakecloud, floci]
+        service: [s3, dynamodb, sqs, sns, secretsmanager, ssm, kms, sts, iam, events, logs, lambda]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: aws/aws-emulator-evaluation-suite
+          ref: ${{ inputs.suite_ref }}
+          path: evs
+      - uses: astral-sh/setup-uv@v6
+      - name: Install runner
+        working-directory: evs
+        run: uv sync -q --locked --extra checks
+
+      - name: Start target
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            awsemu)
+              curl -fsSLo emu.deb https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+              sudo dpkg -i emu.deb >/dev/null
+              mkdir -p "$RUNNER_TEMP/emuhome"
+              HOME="$RUNNER_TEMP/emuhome" EMULATOR_TELEMETRY=off nohup aws-emulator -p 4566 > target.log 2>&1 &
+              health="curl -sfk https://127.0.0.1:4566/__admin/health"
+              echo "ARGS=--endpoint https://127.0.0.1:4566 --emulator-home $RUNNER_TEMP/emuhome" >> "$GITHUB_ENV"
+              echo "VERSION=$(aws-emulator -v | head -1)" >> "$GITHUB_ENV" ;;
+            localstack)
+              docker run -d --name t -p 127.0.0.1:4566:4566 -v /var/run/docker.sock:/var/run/docker.sock localstack/localstack:4.12 >/dev/null
+              health="curl -sf http://127.0.0.1:4566/_localstack/health"
+              echo "VERSION=localstack 4.12" >> "$GITHUB_ENV" ;;
+            fakecloud)
+              curl -fsSL https://github.com/faiscadev/fakecloud/releases/download/v0.51.0/fakecloud-v0.51.0-linux-amd64.tar.gz | tar xz
+              nohup ./fakecloud-v0.51.0-linux-amd64/fakecloud --addr 127.0.0.1:4566 --log-level warn > target.log 2>&1 &
+              health="curl -sf http://127.0.0.1:4566/_fakecloud/health"
+              echo "VERSION=fakecloud v0.51.0" >> "$GITHUB_ENV" ;;
+            floci)
+              docker run -d --name t -p 127.0.0.1:4566:4566 -v /var/run/docker.sock:/var/run/docker.sock floci/floci:2.4.0 >/dev/null
+              health="curl -sf http://127.0.0.1:4566/_floci/health"
+              echo "VERSION=floci 2.4.0" >> "$GITHUB_ENV" ;;
+          esac
+          for i in $(seq 1 1200); do $health >/dev/null 2>&1 && break; sleep 0.1; done
+          $health >/dev/null
+          if [ "${{ matrix.target }}" != awsemu ]; then
+            echo "ARGS=--endpoint http://127.0.0.1:4566 --auth off" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run fidelity tests
+        working-directory: evs
+        run: |
+          set -uo pipefail
+          mkdir -p ../reports
+          python3 -c "import json,sys;[print(d['path']) for d in map(json.loads,open('manifest.jsonl')) if d['service']=='${{ matrix.service }}']" > ../tests.txt
+          echo "tests: $(wc -l < ../tests.txt)"
+          # Tests share one emulator per job (the suite recommends one per test); names are unique per run.
+          xargs -P 4 -I{} sh -c 'f={}; uv run -q fidelity-tests-runner run "$f" $ARGS --timeout 60 --report ../reports/$(basename "$f" .py).json >/dev/null 2>&1; true' < ../tests.txt
+          uv run -q fidelity-tests-runner summarize ../reports --by-service | tee ../summary.txt
+          uv run -q fidelity-tests-runner summarize ../reports --json > ../summary.json
+          {
+            echo "### $VERSION / ${{ matrix.service }}"
+            echo '```'; cat ../summary.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fidelity-${{ matrix.target }}-${{ matrix.service }}
+          path: |
+            summary.txt
+            summary.json
+            reports/

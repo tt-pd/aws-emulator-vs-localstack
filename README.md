@@ -12,3 +12,12 @@ Each job starts from a cold runner (no cache) and measures:
 - Resident memory after the benchmark
 
 Run: Actions → bench → Run workflow.
+
+## Fidelity
+
+`fidelity.yml` runs the fidelity tests from [aws/aws-emulator-evaluation-suite](https://github.com/aws/aws-emulator-evaluation-suite) for 12 services against each target. Non-AWS targets run with `--auth off` (fixed keys `test`/`test`).
+
+Caveats:
+
+- The suite is written alongside AWS Emulator, so gaps it finds are fixed there first. Scores favor AWS Emulator by construction.
+- Tests in one job share one emulator; the suite recommends one emulator per test.
