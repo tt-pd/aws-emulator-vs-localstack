@@ -1,0 +1,115 @@
+name: bench
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Repetitions per target"
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      runs: ${{ steps.m.outputs.runs }}
+    steps:
+      - id: m
+        run: echo "runs=$(seq -s, 1 ${{ inputs.runs }} | sed 's/^/[/;s/$/]/')" >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [awsemu, localstack]
+        run: ${{ fromJSON(needs.matrix.outputs.runs) }}
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Prepare python deps
+        run: uv run -q --with boto3 python -c "import boto3"
+
+      - name: Setup AWS Emulator
+        if: matrix.target == 'awsemu'
+        run: |
+          set -euo pipefail
+          t0=$(date +%s.%N)
+          curl -fsSLo emu.deb https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+          t1=$(date +%s.%N)
+          sudo apt-get install -y -qq ./emu.deb >/dev/null
+          t2=$(date +%s.%N)
+          EMULATOR_TELEMETRY=off nohup aws-emulator --idle-timeout 900 > emu.log 2>&1 &
+          for i in $(seq 1 600); do
+            curl -sf --cacert ~/.aws/emulator/9297/ca.pem https://127.0.0.1:9297/__admin/health >/dev/null 2>&1 && break
+            sleep 0.05
+          done
+          t3=$(date +%s.%N)
+          echo "version=$(aws-emulator -v | head -1)" >> phases.txt
+          echo "fetch=$(echo "$t1-$t0" | bc)" >> phases.txt
+          echo "install=$(echo "$t2-$t1" | bc)" >> phases.txt
+          echo "start=$(echo "$t3-$t2" | bc)" >> phases.txt
+          {
+            echo "AWS_ENDPOINT_URL=https://127.0.0.1:9297"
+            echo "AWS_SHARED_CREDENTIALS_FILE=$HOME/.aws/emulator/9297/emulator_credentials"
+            echo "AWS_CONFIG_FILE=$HOME/.aws/emulator/9297/config"
+            echo "AWS_DISABLE_HOST_PREFIX_INJECTION=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup LocalStack
+        if: matrix.target == 'localstack'
+        run: |
+          set -euo pipefail
+          t0=$(date +%s.%N)
+          docker pull -q localstack/localstack:4.12 >/dev/null
+          t1=$(date +%s.%N)
+          docker run -d --name ls -p 127.0.0.1:4566:4566 localstack/localstack:4.12 >/dev/null
+          for i in $(seq 1 1200); do
+            curl -sf http://127.0.0.1:4566/_localstack/health >/dev/null 2>&1 && break
+            sleep 0.05
+          done
+          t2=$(date +%s.%N)
+          echo "version=localstack 4.12" >> phases.txt
+          echo "fetch=$(echo "$t1-$t0" | bc)" >> phases.txt
+          echo "install=0" >> phases.txt
+          echo "start=$(echo "$t2-$t1" | bc)" >> phases.txt
+          {
+            echo "AWS_ENDPOINT_URL=http://127.0.0.1:4566"
+            echo "AWS_ACCESS_KEY_ID=test"
+            echo "AWS_SECRET_ACCESS_KEY=test"
+          } >> "$GITHUB_ENV"
+
+      - name: Bench
+        run: |
+          set -euo pipefail
+          uv run -q --with boto3 python bench.py | tee bench.txt
+          if [ "${{ matrix.target }}" = awsemu ]; then
+            echo "rss_mib=$(( $(ps -o rss= -C aws-emulator | head -1) / 1024 ))" >> phases.txt
+          else
+            echo "rss_mib=$(docker stats --no-stream --format '{{.MemUsage}}' ls | cut -d/ -f1 | tr -d ' ')" >> phases.txt
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.target }} run ${{ matrix.run }}"
+            echo '```'
+            cat phases.txt bench.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out && cp phases.txt bench.txt out/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.target }}-${{ matrix.run }}
+          path: out/
