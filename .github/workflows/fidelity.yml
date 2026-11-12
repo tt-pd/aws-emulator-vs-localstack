@@ -43,7 +43,7 @@ jobs:
               echo "ARGS=--endpoint https://127.0.0.1:4566 --emulator-home $RUNNER_TEMP/emuhome" >> "$GITHUB_ENV"
               echo "VERSION=$(aws-emulator -v | head -1)" >> "$GITHUB_ENV" ;;
             localstack)
-              docker run -d --name t -p 127.0.0.1:4566:4566 -v /var/run/docker.sock:/var/run/docker.sock localstack/localstack:4.12 >/dev/null
+              docker run -d --name target -p 127.0.0.1:4566:4566 -v /var/run/docker.sock:/var/run/docker.sock localstack/localstack:4.12 >/dev/null
               health="curl -sf http://127.0.0.1:4566/_localstack/health"
               echo "VERSION=localstack 4.12" >> "$GITHUB_ENV" ;;
             fakecloud)
@@ -52,7 +52,7 @@ jobs:
               health="curl -sf http://127.0.0.1:4566/_fakecloud/health"
               echo "VERSION=fakecloud v0.51.0" >> "$GITHUB_ENV" ;;
             floci)
-              docker run -d --name t -p 127.0.0.1:4566:4566 -v /var/run/docker.sock:/var/run/docker.sock floci/floci:2.4.0 >/dev/null
+              docker run -d --name target -p 127.0.0.1:4566:4566 -v /var/run/docker.sock:/var/run/docker.sock floci/floci:2.4.0 >/dev/null
               health="curl -sf http://127.0.0.1:4566/_floci/health"
               echo "VERSION=floci 2.4.0" >> "$GITHUB_ENV" ;;
           esac
