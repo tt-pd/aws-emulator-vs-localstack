@@ -32,6 +32,8 @@ jobs:
             options: --device /dev/fuse
           - name: device-sys-admin
             options: --device /dev/fuse --cap-add SYS_ADMIN
+          - name: device-sys-admin-apparmor-unconfined
+            options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
     container:
       image: ubuntu:24.04
       options: ${{ matrix.options }}
