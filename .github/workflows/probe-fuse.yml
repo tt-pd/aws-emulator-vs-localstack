@@ -1,0 +1,155 @@
+name: probe-fuse
+
+on:
+  push:
+    branches:
+      - probe/fuse-job-container
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: host fuse support
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check host
+        run: |
+          set -x
+          ls -l /dev/fuse || true
+          grep fuse /proc/filesystems || true
+
+  container:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: device-only
+            options: --device /dev/fuse
+          - name: device-sys-admin
+            options: --device /dev/fuse --cap-add SYS_ADMIN
+    container:
+      image: ubuntu:24.04
+      options: ${{ matrix.options }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check container
+        run: |
+          set -x
+          ls -l /dev/fuse || true
+          grep fuse /proc/filesystems || true
+          id
+          grep -E 'Cap(Prm|Eff|Bnd)' /proc/self/status || true
+          cat /proc/self/attr/current || true
+
+      - name: Install FUSE toolchain
+        run: |
+          set -e
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 libfuse3-dev gcc pkg-config util-linux >/dev/null
+
+      - name: Write probe filesystem
+        run: |
+          cat > /tmp/probe-fuse.c <<'EOF'
+          #define FUSE_USE_VERSION 31
+          #include <fuse3/fuse.h>
+          #include <errno.h>
+          #include <string.h>
+
+          static const char *content = "fuse-ok\n";
+          static const char *file_path = "/hello.txt";
+
+          static int probe_getattr(const char *path, struct stat *st, struct fuse_file_info *fi) {
+            (void)fi;
+            memset(st, 0, sizeof(*st));
+            if (strcmp(path, "/") == 0) {
+              st->st_mode = S_IFDIR | 0755;
+              st->st_nlink = 2;
+              return 0;
+            }
+            if (strcmp(path, file_path) == 0) {
+              st->st_mode = S_IFREG | 0444;
+              st->st_nlink = 1;
+              st->st_size = (off_t)strlen(content);
+              return 0;
+            }
+            return -ENOENT;
+          }
+
+          static int probe_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
+                                   off_t offset, struct fuse_file_info *fi,
+                                   enum fuse_readdir_flags flags) {
+            (void)path;
+            (void)offset;
+            (void)fi;
+            (void)flags;
+            filler(buf, ".", NULL, 0, 0);
+            filler(buf, "..", NULL, 0, 0);
+            filler(buf, "hello.txt", NULL, 0, 0);
+            return 0;
+          }
+
+          static int probe_open(const char *path, struct fuse_file_info *fi) {
+            (void)fi;
+            return strcmp(path, file_path) == 0 ? 0 : -ENOENT;
+          }
+
+          static int probe_read(const char *path, char *buf, size_t size, off_t offset,
+                                struct fuse_file_info *fi) {
+            size_t length;
+            (void)fi;
+            if (strcmp(path, file_path) != 0) return -ENOENT;
+            length = strlen(content);
+            if ((size_t)offset >= length) return 0;
+            if (offset + size > length) size = length - (size_t)offset;
+            memcpy(buf, content + offset, size);
+            return (int)size;
+          }
+
+          static const struct fuse_operations probe_ops = {
+            .getattr = probe_getattr,
+            .readdir = probe_readdir,
+            .open = probe_open,
+            .read = probe_read,
+          };
+
+          int main(int argc, char *argv[]) {
+            return fuse_main(argc, argv, &probe_ops, NULL);
+          }
+          EOF
+
+      - name: Mount and read
+        run: |
+          set -euo pipefail
+          gcc -Wall -Wextra -O2 -o /tmp/probe-fuse /tmp/probe-fuse.c $(pkg-config --cflags --libs fuse3)
+          mkdir -p /tmp/fuse-mnt
+          /tmp/probe-fuse -f /tmp/fuse-mnt >/tmp/fuse.log 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 100); do
+            if mountpoint -q /tmp/fuse-mnt; then
+              ok=1
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          echo "--- fuse.log ---"
+          cat /tmp/fuse.log || true
+          if [ "$ok" -ne 1 ]; then
+            echo "RESULT=fuse-mount-failed"
+            exit 1
+          fi
+          echo "--- mounted file ---"
+          cat /tmp/fuse-mnt/hello.txt
+          test "$(cat /tmp/fuse-mnt/hello.txt)" = "fuse-ok"
+          fusermount3 -u /tmp/fuse-mnt
+          echo "RESULT=fuse-mount-ok"
